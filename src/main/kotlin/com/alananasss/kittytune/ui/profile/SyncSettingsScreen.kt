@@ -320,7 +320,7 @@ fun SyncOptionsPage() {
                     playerPrefs.setSyncLikesEnabled(enabled)
                     if (enabled) {
                         scope.launch {
-                            com.alananasss.kittytune.data.sync.SyncLikes.seedMissing()
+                            com.alananasss.kittytune.data.sync.SyncLikes.seedAllMissing()
                             com.alananasss.kittytune.data.sync.SyncLikes.seedMissingPlaylists()
                             SyncScheduler.triggerImmediateSync("sync likes enabled")
                         }
@@ -701,7 +701,7 @@ internal fun PairDeviceDialog(
                             }
                             busy = true
                             scope.launch {
-                                val result = SyncClient.exchange(peer)
+                                val result = SyncClient.pair(peer)
                                 busy = false
                                 when (result) {
                                     is SyncClient.Result.Success -> {

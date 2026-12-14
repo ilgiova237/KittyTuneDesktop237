@@ -34,7 +34,7 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
             fun accept() {
                 if (scanner.scan(line.bytes(), line.size())) {
                     index(scanner.deviceId, scanner.seq, scanner.kind, lineStart, line.size(), true,
-                        scanner.like ?: if (scanner.kind == SyncKinds.LIKE) decode(line.text())?.let(::likeHeader) else null)
+                        if (scanner.kind == SyncKinds.LIKE) decode(line.text())?.let(::likeHeader) else scanner.like)
                 } else {
                     val event = decode(line.text())
                     if (event?.isWellFormed == true) index(event, lineStart, line.size())
@@ -77,7 +77,7 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
     private fun likeHeader(event: SyncEvent): LikeHeader? =
         if (event.kind != SyncKinds.LIKE) null
         else runCatching { gson.fromJson(event.payload, LikePayload::class.java) }.getOrNull()
-            ?.let { LikeHeader(it.trackId, it.liked, it.atMs, it.track != null) }
+            ?.let { LikeHeader(it.trackId, it.liked, it.atMs, it.track != null, source = it.source ?: it.track?.source) }
 
     private fun index(event: SyncEvent, offset: Long, length: Int) =
         index(event.deviceId, event.seq, event.kind, offset, length, event.isWellFormed, likeHeader(event))
@@ -112,7 +112,7 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
     /** Every like and unlike with its device, from the index alone. */
     @Synchronized fun likes(): List<Pair<String, LikeHeader>> {
         load()
-        return records.values.mapNotNull { record -> record.like?.let { record.deviceId to it } }
+        return records.values.mapNotNull { record -> record.like?.let { record.deviceId to it.copy(seq = record.seq) } }
     }
 
     /** The like events that carry a track, for [trackIds] only. */
@@ -121,13 +121,20 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
         return read(records.values.filter { it.like?.hasTrack == true && it.like.trackId in trackIds })
     }
 
+    @Synchronized fun ranges(): Map<String, List<SyncSeqRange>> {
+        load()
+        return syncSequenceRanges(records.values.map { it.deviceId to it.seq })
+    }
+
     @Synchronized fun eventsToSend(
         peerMarks: Map<String, Long>, peerDeviceId: String? = null,
         limit: Int = SyncMerge.MAX_EVENTS_PER_EXCHANGE,
+        peerRanges: Map<String, List<SyncSeqRange>> = emptyMap(),
     ): List<SyncEvent> {
         load()
         val selected = records.values.asSequence()
             .filter { it.wellFormed && it.deviceId != peerDeviceId && it.seq > (peerMarks[it.deviceId] ?: 0L) }
+            .filterNot { syncRangeContains(peerRanges[it.deviceId], it.seq) }
             .sortedWith(compareBy({ it.deviceId }, { it.seq }))
             .take(limit).toList()
         return read(selected)

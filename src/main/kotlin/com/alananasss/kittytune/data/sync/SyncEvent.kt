@@ -116,6 +116,7 @@ data class LikePayload(
     val liked: Boolean,
     val atMs: Long,
     val track: com.alananasss.kittytune.domain.Track? = null,
+    val source: String? = null,
 )
 
 /**
@@ -131,4 +132,5 @@ data class PlaylistLikePayload(
     val atMs: Long,
     val permalinkUrl: String? = null,
     val urn: String? = null,
+    val info: SyncPlaylistInfo? = null,
 )

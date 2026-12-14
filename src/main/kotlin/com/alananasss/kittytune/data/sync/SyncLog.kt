@@ -18,6 +18,7 @@ object SyncLog {
     private val file: File by lazy { File(AppDirs.dataDir, "sync_log.jsonl") }
     private val prefs by lazy { NamedPrefs("sync_state") }
 
+    private val sequenceFloor by lazy { SyncSequenceFloor(File(file.parentFile, file.name + ".sequence")) }
     private val journal by lazy { SyncJournal(file, gson) }
     private var receivedMarks = emptyMap<String, Long>()
     private var loaded = false
@@ -28,8 +29,10 @@ object SyncLog {
      * Not derived from the hostname or the MAC address: both change, and an identity that changes
      * makes every past event look like it came from a device we have never met.
      */
-    val deviceId: String by lazy {
-        prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+    @get:Synchronized
+    val deviceId: String
+        get() {
+        return sessionFile.read()?.deviceId ?: prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
             .also { prefs.putString(KEY_DEVICE_ID, it) }
     }
 
@@ -38,6 +41,37 @@ object SyncLog {
         get() = prefs.getString(KEY_DEVICE_NAME, null)?.takeIf { it.isNotBlank() }
             ?: defaultDeviceName()
         set(value) = prefs.putString(KEY_DEVICE_NAME, value.trim().take(64))
+
+    private val sessionFile by lazy { SyncSessionFile(File(file.parentFile, file.name + ".session")) }
+    val sessionPaused: Boolean get() = sessionFile.read()?.paused ?: prefs.getBoolean("session_paused", false)
+
+    @Synchronized fun endAccountSession() {
+        sessionFile.write(SyncSessionState(deviceId, true))
+        prefs.putBoolean("session_paused", true)
+        SyncScheduler.stop()
+        SyncService.stop()
+        SyncPeers.forgetAll()
+        archiveSyncJournal(file)
+        // The archive remains available; reset only the live journal's in-memory index.
+        journal.clear()
+        java.nio.file.Files.deleteIfExists(File(file.parentFile, file.name + ".sequence").toPath())
+        receivedMarks = emptyMap()
+        val nextDeviceId = UUID.randomUUID().toString()
+        prefs.putString(KEY_DEVICE_ID, nextDeviceId)
+        prefs.remove(KEY_MARKS)
+        prefs.remove("cleared_local_seq")
+        prefs.all().keys.filter { it.startsWith("peer_marks_") }.forEach { prefs.remove(it) }
+        sessionFile.write(SyncSessionState(nextDeviceId, true))
+        loaded = true
+    }
+
+    @Synchronized fun beginPairedSession() {
+        if (!sessionPaused) return
+        // Retry an interrupted logout before allowing explicit pairing to send anything.
+        endAccountSession()
+        prefs.putBoolean("session_paused", false)
+        sessionFile.write(SyncSessionState(deviceId, false))
+    }
 
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NAME = "device_name"
@@ -98,9 +132,9 @@ object SyncLog {
     }
 
     @Synchronized
-    fun eventsToSend(marks: Map<String, Long>, peerDeviceId: String): List<SyncEvent> {
+    fun eventsToSend(marks: Map<String, Long>, peerDeviceId: String, ranges: Map<String, List<SyncSeqRange>> = emptyMap()): List<SyncEvent> {
         ensureLoaded()
-        return journal.eventsToSend(marks, peerDeviceId)
+        return journal.eventsToSend(marks, peerDeviceId, peerRanges = ranges)
     }
 
     /**
@@ -114,10 +148,11 @@ object SyncLog {
      */
     @Synchronized
     fun append(kind: String, payload: Any, timestampMs: Long = System.currentTimeMillis()): SyncEvent {
+        check(!sessionPaused) { "Sync is paused until explicit pairing" }
         ensureLoaded()
         val event = SyncEvent(
             deviceId = deviceId,
-            seq = journal.maxSequence(deviceId) + 1,
+            seq = nextSyncSequence(journal.maxSequence(deviceId), sequenceFloor.read()),
             timestampMs = timestampMs,
             kind = kind,
             payload = gson.toJson(payload),
@@ -130,9 +165,10 @@ object SyncLog {
 
     @Synchronized
     fun appendBatch(items: List<BatchItem>): List<SyncEvent> {
+        check(!sessionPaused) { "Sync is paused until explicit pairing" }
         if (items.isEmpty()) return emptyList()
         ensureLoaded()
-        var currentSeq = journal.maxSequence(deviceId) + 1
+        var currentSeq = nextSyncSequence(journal.maxSequence(deviceId), sequenceFloor.read())
         val created = ArrayList<SyncEvent>(items.size)
         for (item in items) {
             created.add(
@@ -210,6 +246,17 @@ object SyncLog {
         prefs.putString(keyPeerMarks(peerDeviceId), gson.toJson(marks))
     }
 
+    @Synchronized fun ranges(): Map<String, List<SyncSeqRange>> { ensureLoaded(); return journal.ranges() }
+
+    fun peerRanges(id: String): Map<String, List<SyncSeqRange>> {
+        val raw=prefs.getString("peer_ranges_$id", null) ?: return emptyMap()
+        val type=object : com.google.gson.reflect.TypeToken<Map<String, List<SyncSeqRange>>>() {}.type
+        return runCatching { gson.fromJson<Map<String,List<SyncSeqRange>>>(raw,type) }.getOrNull().orEmpty()
+    }
+    fun setPeerRanges(id: String, ranges: Map<String, List<SyncSeqRange>>?) {
+        prefs.putString("peer_ranges_$id", gson.toJson(ranges.orEmpty()))
+    }
+
     private fun keyPeerMarks(peerDeviceId: String) = "$PEER_MARKS_PREFIX$peerDeviceId"
 
     private const val PEER_MARKS_PREFIX = "peer_marks_"
@@ -229,6 +276,9 @@ object SyncLog {
      */
     @Synchronized
     fun clear() {
+        ensureLoaded()
+        val floor = maxOf(journal.maxSequence(deviceId), sequenceFloor.read())
+        sequenceFloor.save(floor)
         journal.clear()
         receivedMarks = emptyMap()
         loaded = true
