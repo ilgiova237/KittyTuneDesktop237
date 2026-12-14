@@ -173,15 +173,18 @@ object SyncLikes {
 
     /** The same for playlist likes, which are held as bare ids and so need nothing but the id. */
     suspend fun seedMissingPlaylists(): Int {
-        val known = playlistEventsById().keys
+        val known = playlistEventsById()
+        val resolved = resolvePlaylists()
         val library = runCatching { LikeRepository.likedPlaylists.value }.getOrDefault(emptySet())
-        val missing = library.filter { it !in known }
+        val missing = library.filter { id -> id !in known || (
+            resolved[id]?.liked == true && known[id].orEmpty().none { it.info?.usable() == true } && playlistInfo(id) != null)
+        }
         if (missing.isEmpty()) return 0
         val now = System.currentTimeMillis()
         val items = missing.take(MAX_SEED_PER_PASS).map { id ->
             SyncLog.BatchItem(
                 kind = SyncKinds.PLAYLIST_LIKE,
-                payload = PlaylistLikePayload(playlistId = id, liked = true, atMs = 0L, info = playlistInfo(id)),
+                payload = PlaylistLikePayload(playlistId = id, liked = true, atMs = resolved[id]?.atMs ?: 0L, info = playlistInfo(id)),
                 timestampMs = 0L,
             )
         }
@@ -311,7 +314,9 @@ object SyncLikes {
 
     private fun resolvePlaylists(): Map<Long, ResolvedPlaylist> {
         val winners = HashMap<Long, Pair<SyncEvent, PlaylistLikePayload>>()
+        val descriptions = HashMap<Long, SyncPlaylistInfo>()
         for ((event, payload) in playlistEvents()) {
+            payload.info?.takeIf { it.usable() }?.let { descriptions[payload.playlistId] = it }
             val current = winners[payload.playlistId]
             if (current == null || syncEditBeats(payload.atMs, event.deviceId, event.seq, current.second.atMs, current.first.deviceId, current.first.seq)) {
                 winners[payload.playlistId] = event to payload
@@ -323,7 +328,7 @@ object SyncLikes {
                 atMs = won.second.atMs,
                 permalinkUrl = won.second.permalinkUrl,
                 urn = won.second.urn,
-                info = won.second.info,
+                info = won.second.info ?: descriptions[won.second.playlistId],
             )
         }
     }

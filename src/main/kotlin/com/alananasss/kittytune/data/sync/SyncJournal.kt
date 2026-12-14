@@ -34,7 +34,7 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
             fun accept() {
                 if (scanner.scan(line.bytes(), line.size())) {
                     index(scanner.deviceId, scanner.seq, scanner.kind, lineStart, line.size(), true,
-                        if (scanner.kind == SyncKinds.LIKE) decode(line.text())?.let(::likeHeader) else scanner.like)
+                        scanner.like ?: if (scanner.kind == SyncKinds.LIKE) decode(line.text())?.let(::likeHeader) else null)
                 } else {
                     val event = decode(line.text())
                     if (event?.isWellFormed == true) index(event, lineStart, line.size())
