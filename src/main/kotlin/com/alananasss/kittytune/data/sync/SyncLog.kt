@@ -42,10 +42,14 @@ object SyncLog {
             ?: defaultDeviceName()
         set(value) = prefs.putString(KEY_DEVICE_NAME, value.trim().take(64))
 
+    @Volatile private var pauseRequested = false
     private val sessionFile by lazy { SyncSessionFile(File(file.parentFile, file.name + ".session")) }
-    val sessionPaused: Boolean get() = sessionFile.read()?.paused ?: prefs.getBoolean("session_paused", false)
+    val sessionPaused: Boolean get() = pauseRequested || (sessionFile.read()?.paused ?: prefs.getBoolean("session_paused", false))
 
     @Synchronized fun endAccountSession() {
+        pauseRequested = true
+        SyncScheduler.stop()
+        SyncService.stop()
         sessionFile.write(SyncSessionState(deviceId, true))
         prefs.putBoolean("session_paused", true)
         SyncScheduler.stop()
@@ -71,6 +75,7 @@ object SyncLog {
         endAccountSession()
         prefs.putBoolean("session_paused", false)
         sessionFile.write(SyncSessionState(deviceId, false))
+        pauseRequested = false
     }
 
     private const val KEY_DEVICE_ID = "device_id"
