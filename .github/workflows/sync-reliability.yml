@@ -22,7 +22,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x gradlew
-          ./gradlew compileKotlin test --tests 'com.alananasss.kittytune.data.sync.Sync*Test' --stacktrace --console=plain --no-daemon --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' -Pkotlin.compiler.execution.strategy=in-process 2>&1 | tee sync-reliability.log
+          ./gradlew :compileKotlin :test --tests 'com.alananasss.kittytune.data.sync.Sync*Test' --stacktrace --console=plain --no-daemon --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' -Pkotlin.compiler.execution.strategy=in-process 2>&1 | tee sync-reliability.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

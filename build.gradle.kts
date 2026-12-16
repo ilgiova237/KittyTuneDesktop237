@@ -48,7 +48,6 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.28.0")
     implementation("org.tukaani:xz:1.12")
     implementation("com.github.z-huang.InnerTune:lrclib:0.5.10")
-    implementation("com.github.houbb:opencc4j:1.14.0")
     implementation(compose.desktop.currentOs)
     // Nucleus: native windows through Tao (no AWT window, native Wayland), tray without AWT.
     // 3.0 line: the AWT backend is gone, and it is the one built against Compose 1.13 (Nucleus reaches into
@@ -425,7 +424,7 @@ nucleus {
             }
             garbageCollector.set(dev.nucleusframework.desktop.application.dsl.NativeImageGarbageCollector.G1)
             autoIncludeResources.set(true)
-            reflectionForProjectClasses.set(true)
+            reflectionForProjectClasses.set(false)
             toolchain {
                 distribution.set(dev.nucleusframework.desktop.application.dsl.GraalvmDistribution.COMMUNITY)
                 val graalvmHomeProp = providers.gradleProperty("graalvmHome").orNull
@@ -450,8 +449,15 @@ nucleus {
             if (desktopIsMac) {
                 buildArgs.add("-H:ConfigurationFileDirectories=${project.file("native/config/trace-macos").absolutePath}")
             }
-            if (desktopIsLinux || desktopIsMac) {
+            if (desktopIsLinux || desktopIsMac || desktopIsWindows) {
                 buildArgs.addAll(sqliteNativeImageBuildArgs(layout.buildDirectory.dir("native/sqlite-export").get().asFile))
+                buildArgs.addAll(externalProjectResourceNativeImageBuildArgs())
+            }
+            if (desktopIsWindows) {
+                buildArgs.addAll(windowsExternalNativeImageBuildArgs())
+            }
+            if (desktopIsLinux) {
+                buildArgs.add("-H:ConfigurationFileDirectories=${project.file("native/config/static/config-dbus").absolutePath}")
             }
             val graalGeneratedDir = layout.buildDirectory.dir("graalvm/generated").get().asFile
             buildArgs.addAll(
@@ -461,7 +467,6 @@ nucleus {
                 "-H:ConfigurationFileDirectories=${project.file("native/config/static/config-gson").absolutePath}",
                 "-H:ConfigurationFileDirectories=${project.file("native/config/static/config-net").absolutePath}",
                 "-H:ConfigurationFileDirectories=${project.file("native/config/static/config-nucleus").absolutePath}",
-                "-H:ConfigurationFileDirectories=${project.file("native/config/static/config-dbus").absolutePath}",
                 "-H:ConfigurationFileDirectories=${graalGeneratedDir.resolve("app").absolutePath}",
                 "-H:ConfigurationFileDirectories=${graalGeneratedDir.resolve("jna").absolutePath}",
                 "-H:ConfigurationFileDirectories=${graalGeneratedDir.resolve("lib").absolutePath}",
@@ -481,6 +486,10 @@ abstract class ExtractExternalNativesTask : DefaultTask() {
     @get:InputFiles
     @get:Classpath
     abstract val runtimeJars: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:Optional
+    abstract val extraFiles: ConfigurableFileCollection
 
     @get:Input
     abstract val targetPlatform: Property<String>
@@ -530,11 +539,29 @@ abstract class ExtractExternalNativesTask : DefaultTask() {
                     "org/sqlite/native/Mac/$sqliteArch/",
                 )
             }
-            // Opened before the first window: left in the image, it was written to the temporary folder and loaded
-            // from there at every start (10 ms). The others are needed later, and keep JavaCPP's own cache.
-            "windows" -> listOf("org/sqlite/native/Windows/x86_64/")
+            "windows" -> {
+                val bytedecoArch = if (isArm64) "windows-arm64" else "windows-x86_64"
+                val ortArch = if (isArm64) "win-arm64" else "win-x64"
+                val jnaArch = if (isArm64) "win32-aarch64" else "win32-x86-64"
+                val sqliteArch = if (isArm64) "aarch64" else "x86_64"
+                listOf(
+                    "org/bytedeco/ffmpeg/$bytedecoArch/",
+                    "org/bytedeco/javacpp/$bytedecoArch/",
+                    "org/bytedeco/tensorflowlite/$bytedecoArch/",
+                    "ai/onnxruntime/native/$ortArch/",
+                    "com/sun/jna/$jnaArch/",
+                    "org/sqlite/native/Windows/$sqliteArch/",
+                )
+            }
             else -> emptyList()
         }
+
+        // Nucleus bundleCRuntime copies MSVC's concrt140/msvcp140*/vcruntime140* next to KittyTune.exe;
+        // Windows 10+ resolves UCRT (ucrtbase + api-ms-win-*) natively from System32.
+        val windowsBundledOrSystemDlls = setOf(
+            "concrt140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+            "vcruntime140.dll", "vcruntime140_1.dll", "ucrtbase.dll",
+        )
 
         for (jar in runtimeJars.files) {
             if (!jar.isFile || !jar.name.endsWith(".jar")) continue
@@ -552,7 +579,11 @@ abstract class ExtractExternalNativesTask : DefaultTask() {
                         else -> false
                     }
                     if (!isMatchingLib || prefixes.none { name.startsWith(it) }) continue
-                    val target = File(out, name.substringAfterLast('/'))
+                    val fileName = name.substringAfterLast('/')
+                    if (platform == "windows" && (fileName in windowsBundledOrSystemDlls || fileName.startsWith("api-ms-win-"))) {
+                        continue
+                    }
+                    val target = File(out, fileName)
                     zip.getInputStream(entry).use { input ->
                         target.outputStream().use { output -> input.copyTo(output) }
                     }
@@ -560,6 +591,14 @@ abstract class ExtractExternalNativesTask : DefaultTask() {
                     target.setExecutable(true, false)
                 }
             }
+        }
+
+        for (extra in extraFiles.files) {
+            if (!extra.isFile) continue
+            val target = File(out, extra.name)
+            extra.copyTo(target, overwrite = true)
+            target.setReadable(true, false)
+            target.setExecutable(true, false)
         }
 
         if (platform == "linux") {
@@ -640,21 +679,34 @@ val prepareMacExternalNatives = tasks.register<ExtractExternalNativesTask>("prep
 
 val prepareWindowsExternalNatives = tasks.register<ExtractExternalNativesTask>("prepareWindowsExternalNatives") {
     group = "distribution"
-    description = "Extracts SQLite's library beside the executable, for a start that does not unpack it."
+    description = "Extracts Windows native libraries beside the executable instead of embedding them in the GraalVM heap."
     enabled = desktopIsWindows
+    dependsOn(compileNativeDSP, compileNativeWidevine, compileNativeRive, compileCdmNativeHost)
     runtimeJars.from(configurations.named("runtimeClasspath"))
+    extraFiles.from(
+        layout.buildDirectory.file("generated/native-resources/native/libkittytune_audio_dsp.dll"),
+        layout.buildDirectory.file("generated/native-resources/native/libkittytune_widevine.dll"),
+        layout.buildDirectory.file("generated/native-resources/native/libkittytune_rive.dll"),
+        layout.buildDirectory.file("generated/native-resources/native/widevinelinux/ktcdm.exe"),
+        layout.projectDirectory.file("src/main/resources/native/WebView2Loader.dll"),
+    )
     targetPlatform.set("windows")
     osArch.set(System.getProperty("os.arch"))
     outputDir.set(layout.buildDirectory.dir("generated/app-resources/windows"))
 }
 
-val prepareBundledAppResources = tasks.register<Copy>("prepareBundledAppResources") {
+val prepareBundledAppResources = tasks.register<Sync>("prepareBundledAppResources") {
     group = "distribution"
-    description = "Stages external font files into appResourcesRootDir without duplicating them in source control."
-    from(layout.projectDirectory.dir("src/main/resources/fonts")) {
-        include("kittytune_flex.ttf", "OFL-KittyTuneFlex.txt")
+    description = "Stages external project resources into appResourcesRootDir without duplicating them in source control."
+    val excludeMacIcon = !desktopIsMac
+    val excludeWinIcon = desktopIsMac
+    from(layout.projectDirectory.dir("src/main/resources")) {
+        include("fonts/**", "raw/**", "i18n/**", "icons/**", "pet/**", "flags/**")
+        exclude("raw/waveform_animation.json")
+        if (excludeMacIcon) exclude("icons/kittytune.icns")
+        if (excludeWinIcon) exclude("icons/kittytune.ico")
     }
-    into(layout.buildDirectory.dir("generated/app-resources/common/fonts"))
+    into(layout.buildDirectory.dir("generated/app-resources/common"))
 }
 
 tasks.matching {
@@ -671,20 +723,24 @@ tasks.matching {
 }
 
 tasks.matching { it.name == "runGraalvmNative" }.configureEach {
-    val fontsSrc = layout.projectDirectory.dir("src/main/resources/fonts").asFile
-    val fontsDst = layout.buildDirectory.dir("compose/tmp/main/graalvm/nativeCompile/fonts").get().asFile
-    val libsDirName = if (desktopIsMac) "macos" else "linux"
+    val commonResSrc = layout.buildDirectory.dir("generated/app-resources/common").get().asFile
+    val libsDirName = when {
+        desktopIsMac -> "macos"
+        desktopIsWindows -> "windows"
+        else -> "linux"
+    }
     val externalLibsSrc = layout.buildDirectory.dir("generated/app-resources/$libsDirName").get().asFile
     val externalLibsDst = layout.buildDirectory.dir("compose/tmp/main/graalvm/nativeCompile").get().asFile
+    dependsOn(prepareBundledAppResources)
     if (desktopIsLinux) dependsOn(prepareLinuxExternalNatives)
     if (desktopIsMac) dependsOn(prepareMacExternalNatives)
+    if (desktopIsWindows) dependsOn(prepareWindowsExternalNatives)
     doFirst {
-        fontsDst.mkdirs()
-        listOf("kittytune_flex.ttf", "OFL-KittyTuneFlex.txt").forEach { name ->
-            fontsSrc.resolve(name).copyTo(fontsDst.resolve(name), overwrite = true)
+        externalLibsDst.mkdirs()
+        if (commonResSrc.isDirectory) {
+            commonResSrc.copyRecursively(externalLibsDst, overwrite = true)
         }
-        if ((desktopIsLinux || desktopIsMac) && externalLibsSrc.isDirectory) {
-            externalLibsDst.mkdirs()
+        if ((desktopIsLinux || desktopIsMac || desktopIsWindows) && externalLibsSrc.isDirectory) {
             externalLibsSrc.listFiles()?.filter { it.isFile }?.forEach { lib ->
                 lib.copyTo(externalLibsDst.resolve(lib.name), overwrite = true)
             }
@@ -699,19 +755,28 @@ val generateGraalvmExtraMetadata = tasks.register("generateGraalvmExtraMetadata"
     val classpathFile = layout.buildDirectory.file("native/classpath.txt")
     val scriptsDir = layout.projectDirectory.dir("native/generators")
     val outDir = layout.buildDirectory.dir("graalvm/generated")
+    val targetOs = when {
+        desktopIsWindows -> "windows"
+        desktopIsMac -> "mac"
+        desktopIsLinux -> "linux"
+        else -> "all"
+    }
     dependsOn("jar", "writeNativeClasspath")
     inputs.file(appJar)
     inputs.file(classpathFile)
     inputs.dir(scriptsDir)
+    inputs.property("targetOs", targetOs)
     outputs.dir(outDir)
     doLast {
         val baseOut = outDir.get().asFile
         val pythonCmd = if (System.getProperty("os.name").lowercase().contains("win")) "python" else "python3"
         val generators = scriptsDir.asFile
-        fun runPy(script: String, arg: String, target: String) {
+        fun runPy(script: String, arg: String, target: String, extraArg: String? = null) {
             val targetDir = baseOut.resolve(target)
             targetDir.mkdirs()
-            val proc = ProcessBuilder(pythonCmd, generators.resolve(script).absolutePath, arg, targetDir.absolutePath)
+            val cmd = mutableListOf(pythonCmd, generators.resolve(script).absolutePath, arg, targetDir.absolutePath)
+            if (extraArg != null) cmd.add(extraArg)
+            val proc = ProcessBuilder(cmd)
                 .redirectErrorStream(true)
                 .start()
             val log = proc.inputStream.bufferedReader().readText()
@@ -719,8 +784,8 @@ val generateGraalvmExtraMetadata = tasks.register("generateGraalvmExtraMetadata"
             if (log.isNotBlank()) logger.lifecycle(log.trimEnd())
             if (exit != 0) error("$script failed with exit code $exit")
         }
-        runPy("gen_app_reflect.py", appJar.get().asFile.absolutePath, "app")
-        runPy("gen_jna.py", classpathFile.get().asFile.absolutePath, "jna")
+        runPy("gen_app_reflect.py", appJar.get().asFile.absolutePath, "app", targetOs)
+        runPy("gen_jna.py", classpathFile.get().asFile.absolutePath, "jna", targetOs)
         runPy("gen_lib_reflect.py", classpathFile.get().asFile.absolutePath, "lib")
     }
 }
@@ -770,10 +835,11 @@ tasks.matching { it.name == "unpackGraalvmNucleusNatives" }.configureEach {
     val nucleusAppJar = layout.buildDirectory.dir("compose/tmp/main/graalvm/nucleus-natives").get().asFile.resolve("app.jar")
     val isLinux = desktopIsLinux
     val isMac = desktopIsMac
+    val isWindows = desktopIsWindows
     doLast {
         if (nucleusAppJar.isFile) {
             StripForeignNativesTask.stripJarEntries(nucleusAppJar, logger) {
-                StripForeignNativesTask.shouldKeepGraalvmResource(it, isLinux, isMac)
+                StripForeignNativesTask.shouldKeepGraalvmResource(it, isLinux, isMac, isWindows)
             }
         }
     }
@@ -784,20 +850,17 @@ tasks.matching { it.name == "nativeImageCompile" }.configureEach {
     val graalTmp = layout.buildDirectory.dir("compose/tmp/main/graalvm").get().asFile
     val isLinux = desktopIsLinux
     val isMac = desktopIsMac
-    val nonFlexFontGlobs = (layout.projectDirectory.dir("src/main/resources/fonts").asFile.listFiles() ?: emptyArray())
-        .filter { it.isFile && it.name != "kittytune_flex.ttf" }
-        .map { "\"glob\": \"fonts/${it.name}\"" }
-        .sorted()
+    val isWindows = desktopIsWindows
     doFirst {
-        // Shipped beside the executable (BundledFontFile and externalized native libs); prevent
-        // auto-included/static globs and app.jar from pulling them into the native-image heap.
+        // Shipped beside the executable (BundledResources, BundledFontFile, and externalized native libs);
+        // prevent auto-included/static globs and app.jar from pulling them into the native-image heap.
         val nucleusAppJar = graalTmp.resolve("nucleus-natives/app.jar")
         if (nucleusAppJar.isFile) {
             val needsStrip = ZipFile(nucleusAppJar).use { zip ->
                 val entries = zip.entries()
                 var strip = false
                 while (entries.hasMoreElements()) {
-                    if (!StripForeignNativesTask.shouldKeepGraalvmResource(entries.nextElement().name, isLinux, isMac)) {
+                    if (!StripForeignNativesTask.shouldKeepGraalvmResource(entries.nextElement().name, isLinux, isMac, isWindows)) {
                         strip = true
                         break
                     }
@@ -806,35 +869,140 @@ tasks.matching { it.name == "nativeImageCompile" }.configureEach {
             }
             if (needsStrip) {
                 StripForeignNativesTask.stripJarEntries(nucleusAppJar, logger) {
-                    StripForeignNativesTask.shouldKeepGraalvmResource(it, isLinux, isMac)
+                    StripForeignNativesTask.shouldKeepGraalvmResource(it, isLinux, isMac, isWindows)
                 }
             }
         }
-        val projMeta = graalTmp.resolve("projectResources/reachability-metadata.json")
-        if (projMeta.isFile) {
-            val replacement = if (nonFlexFontGlobs.isEmpty()) "" else nonFlexFontGlobs.joinToString(",\n        ") { "{\n            $it\n        }" }
-            val original = projMeta.readText()
-            val updated = original.replace(
-                Regex("""\{\s*"glob":\s*"fonts/\*\*"\s*\}"""),
-                replacement
-            )
-            if (updated != original) projMeta.writeText(updated)
+        fun isKeepableReachableType(typeName: String): Boolean {
+            if (typeName.startsWith("javax.swing.") ||
+                typeName.startsWith("com.sun.java.swing.") ||
+                typeName.startsWith("com.sun.swing.") ||
+                typeName.startsWith("sun.swing.") ||
+                typeName.startsWith("javax.accessibility.") ||
+                typeName.startsWith("com.sun.java.accessibility.") ||
+                typeName.startsWith("javax.imageio.") ||
+                typeName.startsWith("com.sun.imageio.") ||
+                typeName.startsWith("sun.awt.") ||
+                typeName.startsWith("sun.font.") ||
+                typeName.startsWith("sun.java2d.") ||
+                typeName.startsWith("sun.lwawt.") ||
+                typeName.startsWith("androidx.compose.ui.awt.") ||
+                typeName == "org.jetbrains.skiko.SkiaLayer" ||
+                typeName.startsWith("org.jetbrains.skiko.SkiaLayer$") ||
+                typeName == "org.jetbrains.skiko.HardwareLayer" ||
+                typeName.startsWith("org.jetbrains.skiko.HardwareLayer$") ||
+                typeName == "org.jetbrains.skiko.AWTKt" ||
+                typeName == "org.jetbrains.skiko.AWTLinuxDrawingSurfaceKt" ||
+                typeName == "org.jetbrains.skiko.AccessibilityKt" ||
+                typeName == "org.jetbrains.skiko.PlatformOperationsKt" ||
+                typeName == "org.jetbrains.skiko.DisplayKt" ||
+                typeName.startsWith("org.jetbrains.skiko.swing.") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.AwtRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.Direct3DRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.AbstractDirectSoftwareRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.LinuxSoftwareRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.MetalRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.WindowsSoftwareRenderer") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.WinApiEdtInvoker") ||
+                typeName.startsWith("org.jetbrains.skiko.renderer.LinuxOpenGLRendererKt") ||
+                typeName.startsWith("kotlinx.coroutines.swing.") ||
+                typeName.startsWith("io.ktor.openapi.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.awt.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.swing.")
+            ) return false
+            if (typeName.startsWith("java.awt.") && !typeName.startsWith("java.awt.datatransfer.")) return false
+            if (!isLinux && (
+                typeName.startsWith("org.freedesktop.dbus.") ||
+                typeName.startsWith("com.sun.jna.platform.linux.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.linux.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.xdg.")
+            )) return false
+            if (!isLinux && !isMac && typeName.startsWith("com.sun.jna.platform.unix.")) return false
+            if (!isWindows && (
+                typeName.startsWith("com.sun.jna.platform.win32.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.windows.")
+            )) return false
+            if (!isMac && (
+                typeName.startsWith("com.sun.jna.platform.mac.") ||
+                typeName.startsWith("io.github.vinceglb.filekit.dialogs.platform.mac.")
+            )) return false
+            return true
         }
-        val staticMeta = graalTmp.resolve("staticAnalysis/reachability-metadata.json")
-        if (staticMeta.isFile) {
+        fun isKeepableTypeEntry(entry: Any?): Boolean {
+            val map = entry as? Map<*, *> ?: return true
+            val type = map["type"] ?: return true
+            val keepType = when (type) {
+                is String -> isKeepableReachableType(type)
+                is Map<*, *> -> (type["proxy"] as? List<*>)?.all { it !is String || isKeepableReachableType(it) } ?: true
+                else -> true
+            }
+            if (!keepType) return false
+            val methods = map["methods"] as? List<*> ?: return true
+            return methods.all { m ->
+                val params = (m as? Map<*, *>)?.get("parameterTypes") as? List<*> ?: return@all true
+                params.all { p -> p !is String || isKeepableReachableType(p.removeSuffix("[]")) }
+            }
+        }
+        fun isKeepableResourceEntry(entry: Any?): Boolean {
+            val map = entry as? Map<*, *> ?: return true
+            val glob = map["glob"] as? String
+            if (glob != null) {
+                if (!StripForeignNativesTask.shouldKeepGraalvmResource(glob, isLinux, isMac, isWindows)) return false
+                if (glob.startsWith("com/sun/accessibility/") ||
+                    glob.startsWith("com/sun/java/swing/") ||
+                    glob.startsWith("com/sun/swing/") ||
+                    glob.startsWith("sun/awt/") ||
+                    glob.startsWith("META-INF/services/java.awt.im.spi.")
+                ) return false
+                if (!isLinux && glob.startsWith("META-INF/services/org.freedesktop.dbus.")) return false
+            }
+            val bundle = map["bundle"] as? String
+            if (bundle != null && (
+                bundle.startsWith("com.sun.accessibility.") ||
+                bundle.startsWith("com.sun.java.swing.") ||
+                bundle.startsWith("com.sun.swing.") ||
+                bundle.startsWith("sun.awt.resources.")
+            )) return false
+            return true
+        }
+        fun filterMetadataFile(metaFile: File, filterTypes: Boolean) {
+            if (!metaFile.isFile) return
             @Suppress("UNCHECKED_CAST")
-            val parsed = JsonSlurper().parse(staticMeta) as MutableMap<String, Any?>
-            val resources = (parsed["resources"] as? List<*>)
+            val parsed = JsonSlurper().parse(metaFile) as MutableMap<String, Any?>
+            var changed = false
+            val resources = parsed["resources"] as? List<*>
             if (resources != null) {
-                val filtered = resources.filter { entry ->
-                    val glob = (entry as? Map<*, *>)?.get("glob") as? String
-                    glob == null || StripForeignNativesTask.shouldKeepGraalvmResource(glob, isLinux, isMac)
-                }
-                if (filtered.size != resources.size) {
-                    parsed["resources"] = filtered
-                    staticMeta.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(parsed)) + "\n")
+                val filteredRes = resources.filter(::isKeepableResourceEntry)
+                if (filteredRes.size != resources.size) {
+                    parsed["resources"] = filteredRes
+                    changed = true
                 }
             }
+            if (filterTypes) {
+                for (section in listOf("reflection", "jni")) {
+                    val entries = parsed[section] as? List<*> ?: continue
+                    val filtered = entries.filter(::isKeepableTypeEntry)
+                    if (filtered.size != entries.size) {
+                        parsed[section] = filtered
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                metaFile.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(parsed)) + "\n")
+            }
+        }
+        filterMetadataFile(graalTmp.resolve("projectResources/reachability-metadata.json"), filterTypes = false)
+        filterMetadataFile(graalTmp.resolve("staticAnalysis/reachability-metadata.json"), filterTypes = true)
+        filterMetadataFile(graalTmp.resolve("platformMetadata/reachability-metadata.json"), filterTypes = true)
+        filterMetadataFile(graalTmp.resolve("libraryMetadata/reachability-metadata.json"), filterTypes = true)
+        val metadataRepoDirs = graalTmp.resolve("metadataRepoDirs.txt")
+        if (metadataRepoDirs.isFile) {
+            val keptDirs = metadataRepoDirs.readLines().filterNot { line ->
+                val norm = line.replace('\\', '/')
+                norm.contains("/kotlinx-coroutines-swing/")
+            }
+            metadataRepoDirs.writeText(if (keptDirs.isEmpty()) "" else keptDirs.joinToString("\n", postfix = "\n"))
         }
     }
 }
@@ -1129,10 +1297,51 @@ fun sqliteNativeImageBuildArgs(exportDirectory: File): List<String> = listOf(
     "-H:ExcludeResources=org/sqlite/native/.*",
 )
 
+fun externalProjectResourceNativeImageBuildArgs(): List<String> = listOf(
+    "-H:ExcludeResources=fonts/.*",
+    "-H:ExcludeResources=raw/.*",
+    "-H:ExcludeResources=i18n/.*",
+    "-H:ExcludeResources=icons/.*",
+    "-H:ExcludeResources=pet/.*",
+    "-H:ExcludeResources=flags/.*",
+)
+
+fun windowsExternalNativeImageBuildArgs(): List<String> = listOf(
+    "-H:ExcludeResources=icudtl\\.dat",
+    "-H:ExcludeResources=org/bytedeco/ffmpeg/windows-.*",
+    "-H:ExcludeResources=org/bytedeco/javacpp/windows-.*",
+    "-H:ExcludeResources=org/bytedeco/tensorflowlite/windows-.*",
+    "-H:ExcludeResources=ai/onnxruntime/native/.*",
+    "-H:ExcludeResources=com/sun/jna/.*\\.(dll|so|dylib|jnilib|a|tbd)",
+    "-H:ExcludeResources=native/.*\\.(dll|so|dylib|exe)",
+    "-H:ExcludeResources=skiko-windows-.*\\.dll",
+    "-H:ExcludeResources=nucleus/native/.*",
+    "-H:NativeLinkerOption=/SECTION:.svm_hea,!W",
+)
+
 abstract class StripForeignNativesTask : DefaultTask() {
     companion object {
-        fun shouldKeepGraalvmResource(name: String, isLinux: Boolean, isMac: Boolean = false): Boolean {
-            if (name == "fonts/kittytune_flex.ttf") return false
+        private val EXTERNALIZED_PROJECT_PREFIXES = listOf(
+            "flags/",
+            "fonts/",
+            "i18n/",
+            "icons/",
+            "pet/",
+            "raw/",
+        )
+
+        fun isExternalizedProjectResource(name: String): Boolean {
+            val clean = name.removePrefix("/")
+            return EXTERNALIZED_PROJECT_PREFIXES.any { clean.startsWith(it) }
+        }
+
+        fun shouldKeepGraalvmResource(
+            name: String,
+            isLinux: Boolean,
+            isMac: Boolean = false,
+            isWindows: Boolean = false,
+        ): Boolean {
+            if (isExternalizedProjectResource(name)) return false
             if (name.contains(".dSYM/")) return false
             if (isLinux) {
                 if (name.startsWith("META-INF/native-image/linux-") && name.endsWith("/resource-config.json")) return false
@@ -1157,6 +1366,20 @@ abstract class StripForeignNativesTask : DefaultTask() {
                         (name.startsWith("libskiko-macos-") && name.endsWith(".dylib")) ||
                         (name.startsWith("nucleus/native/darwin-") && name.endsWith(".dylib"))
                 return !isExternalMacNative
+            }
+            if (isWindows) {
+                if (name.startsWith("META-INF/native-image/windows-") && name.endsWith("/resource-config.json")) return false
+                val isExternalWindowsNative =
+                    name == "icudtl.dat" ||
+                        (name.startsWith("org/bytedeco/ffmpeg/windows-") && (name.endsWith(".dll") || name.endsWith("/ffmpeg.exe") || name.endsWith("/ffprobe.exe"))) ||
+                        (name.startsWith("org/bytedeco/javacpp/windows-") && name.endsWith(".dll")) ||
+                        (name.startsWith("org/bytedeco/tensorflowlite/windows-") && name.endsWith(".dll")) ||
+                        (name.startsWith("ai/onnxruntime/native/win-") && name.endsWith(".dll")) ||
+                        (name.startsWith("com/sun/jna/") && (name.endsWith(".dll") || name.endsWith(".so") || name.endsWith(".dylib") || name.endsWith(".jnilib") || name.endsWith(".a") || name.endsWith(".tbd"))) ||
+                        (name.startsWith("skiko-windows-") && name.endsWith(".dll")) ||
+                        (name.startsWith("nucleus/native/win32-") && name.endsWith(".dll")) ||
+                        (name.startsWith("native/") && (name.endsWith(".dll") || name.endsWith(".exe")))
+                return !isExternalWindowsNative
             }
             return true
         }
@@ -1373,6 +1596,9 @@ tasks.register<Test>("headlessTest") {
             "*WindowsUpdateTest", "WindowsNativeDspTest", "AudioLineCloserTest", "PlaybackDrmSessionTest", "*HlsRetirementTest", "*SoundCloudDrmPipelineTest", "DesktopRenderTest", "DesktopDensityTest",
             "ConnectNetworkStateTest", "ConnectRefactorTest", "SyncPlaybackTest", "ConnectWireTest",
             "ConnectSocketListenerTest", "ConnectHandoffTest", "ConnectLanServerTest", "ConnectRenderTest", "LocalizationParityTest",
+            "*SyncProjectionReplayTest", "*SyncHistoricalTimeTest", "*SyncSeedDrainTest", "*SyncEditOrderTest",
+            "*SyncSequenceTest", "*SyncSequenceFloorTest", "*SyncLikeRefreshTest", "*SyncPlaylistInfoTest",
+            "*SyncSessionArchiveTest", "*SyncSessionFileTest", "*SyncFavoriteProviderTest", "*SyncSequenceRangesTest", "*VkImportTest",
             "*DiscordPresenceTest", "TogetherDiscordPartyTest", "*TogetherReactionsTest", "*TogetherReactionPresentationTest",
             "*AudioFxPresetTest",
             "PlayerButtonRowsTest", "PlayheadClockTest", "WheelSeekTest", "PlayingBarsTest", "*WslSidecarSetupTest", "*WslUninstallRenderTest", "*ProtectedTracksNoticeTest", "*ProtectedTracksCardsRenderTest", "*MixQueuePlannerTest", "*MixRenderTest", "*AudioPathRenderTest", "*LyricsSweepRenderTest", "*ShareCardTest",
